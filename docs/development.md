@@ -67,6 +67,19 @@ PASEO_DEV_SEED_HOME=/path/to/home npm run dev # seed from a different source hom
 PASEO_DEV_RESET_HOME=1 npm run dev            # clear and reseed the derived worktree home
 ```
 
+### macOS outbound proxy
+
+Desktop imports a login shell environment on Finder startup. Shell proxy variables can differ from macOS network settings. Electron uses its system session settings. The desktop-managed daemon and plugin workers snapshot macOS HTTP and HTTPS settings at startup. Hub CLI login takes its own snapshot for authorization and polling. Standalone daemons default to environment variables.
+
+To override these defaults on macOS, place one JSON object in `$PASEO_HOME/proxy.json` and restart the affected processes. A running daemon keeps its own settings when a desktop attaches.
+
+- `{"mode":"system"}` respects disabled protocols, simple hostname exclusions, host patterns and IP subnets. Loopback stays direct. An empty system configuration means direct even with inherited proxy variables.
+- `{"mode":"manual","url":"http://proxy.example:8080","bypass":["*.internal.example"]}` sets one HTTP or HTTPS proxy for the default Electron session and daemon. Use bare hostnames or wildcard subdomains. Omit credentials.
+- `{"mode":"direct"}` bypasses proxies for both.
+- `{"mode":"environment"}` keeps Electron on its default settings and selects the daemon and Hub login's existing HTTP_PROXY, HTTPS_PROXY and NO_PROXY handling. Lowercase variables take precedence. HTTP_PROXY also supplies the HTTPS default.
+
+Invalid files block startup. Unavailable settings, PAC and WPAD block initialization. Only global settings apply. Interface-specific entries do not override global routes. HTTP and HTTPS proxies take precedence over SOCKS. A request requiring SOCKS fails without direct fallback. Relay and active Hub connections retry with backoff while the local daemon stays available. Check the daemon log or Hub status for the failure reason. Restart the daemon after changing its proxy settings. Browser profile partitions retain their own routing. Grok usage exports separate HTTP and HTTPS proxies plus NO_PROXY to its CLI. Support for wildcard patterns, CIDRs and simple host exclusions depends on the child client. Other subprocesses keep their inherited environment.
+
 ### Daemon endpoints
 
 - Stable daemon launched by the desktop app: `localhost:6767`.

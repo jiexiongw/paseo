@@ -55,7 +55,7 @@ import { createPluginClientId } from "./plugin-session-identity.js";
 
 import { PluginSettingsStore } from "./settings/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
-import { initializeEnvironmentProxy } from "../network/index.js";
+import { initializeApplicationProxy, proxyOverrides } from "../network/index.js";
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -608,6 +608,7 @@ export function createPluginWorker(options: {
       handle,
       registerProvider,
       registerUsageSource,
+      proxyOverrides,
       registerWorktreeManager,
       registerTunnelProvider,
       registerSettings,
@@ -1309,11 +1310,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   process.once("disconnect", () => {
     if (!closedByShutdown) process.exit(0);
   });
-  process.on("message", (raw) => {
+  process.on("message", async (raw) => {
     const parsed = PluginProcessRequestSchema.safeParse(raw);
     if (!worker && parsed.success && parsed.data.type === "initialize") {
       try {
-        initializeEnvironmentProxy();
+        await initializeApplicationProxy();
         worker = createPluginWorker({ channel, contribute: evaluateBundle(parsed.data.bundle) });
       } catch (error) {
         channel.send({ type: "fatal", error: describeError(error) });

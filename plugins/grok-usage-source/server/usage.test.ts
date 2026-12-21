@@ -102,6 +102,18 @@ echo '{}'`);
       await expect(runGrokUsage()).resolves.toBe("{}\n");
     });
 
+    it("passes proxy overrides only to the usage CLI", async () => {
+      process.env.ALL_PROXY = "http://inherited.invalid";
+      process.env.HTTPS_PROXY = "http://inherited.invalid";
+      installCli(`[ "$HTTPS_PROXY" = "http://manual.invalid" ] && [ "\${ALL_PROXY+x}" != "x" ] || exit 1
+echo '{}'`);
+      await expect(
+        runGrokUsage(undefined, { HTTPS_PROXY: "http://manual.invalid", ALL_PROXY: "" }),
+      ).resolves.toBe("{}\n");
+      expect(process.env.ALL_PROXY).toBe("http://inherited.invalid");
+      expect(process.env.HTTPS_PROXY).toBe("http://inherited.invalid");
+    });
+
     it("rejects excessive output even if the command exits successfully", async () => {
       installCli("head -c 262145 /dev/zero");
       await expect(runGrokUsage()).rejects.toThrow(/output limit/);

@@ -128,10 +128,18 @@ function grokUsageWindow(
   });
 }
 
-export async function runGrokUsage(timeoutMs = 18_500): Promise<string> {
+export async function runGrokUsage(
+  timeoutMs = 18_500,
+  overrides?: Record<string, string>,
+): Promise<string> {
+  const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (value) env[key] = value;
+    else delete env[key];
+  }
   const child = spawnProcess("grok", ["usage", "--json"], {
     cwd: homedir(),
-    env: { ...process.env, NO_COLOR: "1" },
+    env,
     stdio: ["ignore", "pipe", "ignore"],
     detached: process.platform !== "win32",
   });

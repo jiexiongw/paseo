@@ -4,6 +4,7 @@ import path from "node:path";
 import type pino from "pino";
 import { z } from "zod";
 import { daemonKeyFingerprint, isDaemonKeyFingerprint } from "../daemon-keypair.js";
+import { webSocketSetupError } from "../network/index.js";
 import { ensurePrivateFile, writePrivateFileAtomicSync } from "../private-files.js";
 import type { WebSocketLike } from "../websocket-server.js";
 import {
@@ -542,14 +543,22 @@ export class HubRelationshipController implements HubRelationshipManagement {
       closed: (code, reason) => this.socketClosed(generation, code, reason),
       failed: (error) => this.socketFailed(generation, error),
     };
-    this.socket = this.options.remote.openSocket(
-      {
-        daemonId: record.relationship.daemonId,
-        webSocketUrl: record.transport.webSocketUrl,
-        credential: record.credential.secret,
-      },
-      events,
-    );
+    try {
+      this.socket = this.options.remote.openSocket(
+        {
+          daemonId: record.relationship.daemonId,
+          webSocketUrl: record.transport.webSocketUrl,
+          credential: record.credential.secret,
+        },
+        events,
+      );
+    } catch (error) {
+      // Proxy resolution can fail before the socket has registered event handlers.
+      this.socket = null;
+      const failure = webSocketSetupError(error);
+      this.options.logger.warn({ reason: failure.message }, "hub_socket_connect_failed");
+      events.failed(failure);
+    }
   }
 
   private socketConnected(

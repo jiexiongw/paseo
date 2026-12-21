@@ -2,12 +2,15 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
-import type { AddressInfo, Socket } from "node:net";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import pino from "pino";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
+import { UnsupportedSocksProxyError } from "../network/mac-proxy.js";
+import { BoundedExponentialHubRetryPolicy } from "./relationship-retry.js";
 import { OWNER_PERMISSIONS } from "../authorization/index.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
@@ -393,6 +396,94 @@ test("controller redials once after a failed upgrade without also handling its c
   expect(clock.pendingTasks()).toBe(0);
 });
 
+test.each([
+  { name: "stop immediately", sample: 0.5, delays: [500] },
+  {
+    name: "lower jitter bound",
+    sample: 0,
+    delays: [375, 750, 1500, 3000, 6000, 12000, 22500, 22500],
+  },
+  {
+    name: "upper jitter bound",
+    sample: 1 - Number.EPSILON,
+    delays: [625, 1250, 2500, 5000, 10000, 20000, 37500, 37500],
+  },
+])("synchronous Hub SOCKS failure: $name", async ({ sample, delays }) => {
+  const hub = await UpgradeRejectingHub.start([503]);
+  const clock = new ManualRelationshipClock();
+  const schedule = vi.spyOn(clock, "schedule");
+  const remote = new DirectHubRelationshipRemote();
+  const dial = vi.spyOn(remote, "openSocket").mockImplementation(() => {
+    throw new UnsupportedSocksProxyError();
+  });
+  const messages: string[] = [];
+  const logger = pino(
+    { level: "warn" },
+    {
+      write(line) {
+        messages.push(line);
+      },
+    },
+  );
+  const controller = await connectController(hub, clock, remote, {
+    logger,
+    retryPolicy: new BoundedExponentialHubRetryPolicy(() => sample),
+  });
+  try {
+    const reason = new UnsupportedSocksProxyError().message;
+    expect(controller.status()).toMatchObject({ state: "reconnecting", lastError: reason });
+    expect(JSON.parse(messages[0])).toMatchObject({ msg: "hub_socket_connect_failed", reason });
+    expect(messages.join("")).not.toContain("enrollment-token");
+    for (let i = 0; i < delays.length; i++) {
+      if (i > 0) clock.runNext();
+      expect(clock.pendingTasks()).toBe(1);
+      expect(schedule.mock.calls[i][0]).toBe(delays[i]);
+    }
+  } finally {
+    await controller.stop();
+  }
+  expect(clock.pendingTasks()).toBe(0);
+  // Even an already dequeued callback must not restart a stopped controller.
+  schedule.mock.calls.at(-1)![1]();
+  expect(dial).toHaveBeenCalledTimes(delays.length);
+  expect(clock.pendingTasks()).toBe(0);
+});
+
+test("synchronous Hub dial failures retry once per interval and recover without reenrollment", async () => {
+  const hub = await UpgradeRejectingHub.start([{ closeCode: 1001, reason: "shutdown" }]);
+  const clock = new ManualRelationshipClock();
+  const remote = new DirectHubRelationshipRemote();
+  const enroll = vi.spyOn(remote, "enroll");
+  const fail = () => {
+    throw new Error("private proxy input");
+  };
+  const dial = vi
+    .spyOn(remote, "openSocket")
+    .mockImplementationOnce(fail)
+    .mockImplementationOnce(fail);
+  const controller = await connectController(hub, clock, remote);
+  try {
+    expect(controller.status()).toMatchObject({
+      state: "reconnecting",
+      lastError: expect.stringContaining("WebSocket"),
+    });
+    expect(controller.status().lastError).not.toContain("private proxy input");
+    expect(clock.pendingTasks()).toBe(1);
+    clock.runNext();
+    expect(dial).toHaveBeenCalledTimes(2);
+    expect(clock.scheduledAttempts()).toEqual([0, 1]);
+    expect(clock.pendingTasks()).toBe(1);
+    clock.runNext();
+    await hub.expectAttemptReleased(1);
+    await expect.poll(() => clock.scheduledAttempts()).toEqual([0, 1, 0]);
+    expect(enroll).toHaveBeenCalledTimes(1);
+    expect(clock.pendingTasks()).toBe(1);
+  } finally {
+    await controller.stop();
+  }
+  expect(clock.pendingTasks()).toBe(0);
+});
+
 async function startHubReturning(status: number): Promise<string> {
   const server = createServer((_request, response) => {
     response.writeHead(status).end();
@@ -516,7 +607,7 @@ class UpgradeRejectingHub {
       }),
     );
   });
-  private readonly sockets = new Set<Socket>();
+  private readonly sockets = new Set<Duplex>();
   private readonly releasedAttempts = new Map<number, Deferred<void>>();
   private attemptObserved = deferred<void>();
   private attempts = 0;
@@ -641,6 +732,9 @@ const unusedExecutionAgents: HubExecutionAgents = {
   create: async () => {
     throw new Error("Unexpected Hub agent create");
   },
+  control: async () => {
+    throw new Error("Unexpected Hub agent control");
+  },
   subscribe: () => () => undefined,
   invalidateAuthority: async () => undefined,
 };
@@ -648,6 +742,8 @@ const unusedExecutionAgents: HubExecutionAgents = {
 async function connectController(
   hub: UpgradeRejectingHub,
   clock: ManualRelationshipClock,
+  remote = new DirectHubRelationshipRemote(),
+  options: { logger?: pino.Logger; retryPolicy?: HubRelationshipRetryPolicy } = {},
 ): Promise<HubRelationshipController> {
   const paseoHome = await mkdtemp(path.join(tmpdir(), "paseo-hub-socket-"));
   openPaseoHomes.push(paseoHome);
@@ -656,10 +752,10 @@ async function connectController(
     hostname: "test-daemon.local",
     serverId: "server-1",
     daemonKeyFingerprint: `sha256:${createHash("sha256").update("daemon-public-key").digest("hex")}`,
-    logger: pino({ level: "silent" }),
-    remote: new DirectHubRelationshipRemote(),
+    logger: options.logger ?? pino({ level: "silent" }),
+    remote,
     clock,
-    retryPolicy: clock,
+    retryPolicy: options.retryPolicy ?? clock,
     attachSocket: async () => undefined,
     updateAttachedPermissions: () => undefined,
     createExecutionAgents: () => unusedExecutionAgents,

@@ -2,7 +2,7 @@
 import { WebSocket } from "ws";
 import type pino from "pino";
 import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
-import { webSocketProxyAgent } from "./network/index.js";
+import { webSocketProxyAgent, webSocketSetupError } from "./network/index.js";
 import type { ExternalSocketMetadata } from "./websocket-server.js";
 
 export interface RelayTransportOptions {
@@ -45,6 +45,10 @@ type ControlMessage =
   | { type: "ping" }
   | { type: "pong" };
 
+function reconnectDelay(attempt: number): number {
+  return Math.min(30_000, 1000 * attempt);
+}
+
 const CONTROL_PING_INTERVAL_MS = 10_000;
 const CONTROL_STALE_TIMEOUT_MS = 30_000;
 const CONTROL_READY_TIMEOUT_MS = 8_000;
@@ -82,6 +86,8 @@ function tryParseControlMessage(raw: unknown): ControlMessage | null {
       const connectionIds = parsed.connectionIds.filter(
         (id: unknown) => typeof id === "string" && id.trim().length > 0,
       );
+      // A partial list must not be treated as an authoritative removal.
+      if (connectionIds.length !== parsed.connectionIds.length) return null;
       return { type: "sync", connectionIds };
     }
     if (
@@ -124,8 +130,33 @@ export function startRelayTransport({
   let controlLastSeenAt = 0;
   let controlConnectionSeq = 0;
 
+  let activeClients = new Set<string>();
+  const dataRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  const cancelDataRetry = (id: string): void => {
+    clearTimeout(dataRetries.get(id));
+    dataRetries.delete(id);
+  };
+  const resetControlClients = (): void => {
+    activeClients.clear();
+    for (const id of dataRetries.keys()) cancelDataRetry(id);
+  };
+
+  const removeClient = (id: string): void => {
+    activeClients.delete(id);
+    cancelDataRetry(id);
+    const existing = dataSockets.get(id);
+    if (!existing) return;
+    dataSockets.delete(id);
+    try {
+      existing.close(1001, "Client disconnected");
+    } catch {
+      // Already closing.
+    }
+  };
+
   const stop = async (): Promise<void> => {
     stopped = true;
+    resetControlClients();
     if (reconnectTimeout) {
       clearTimeout(reconnectTimeout);
       reconnectTimeout = null;
@@ -156,6 +187,22 @@ export function startRelayTransport({
     dataSockets.clear();
   };
 
+  const tryCreateSocket = (
+    url: string,
+    kind: "control" | "data",
+    connectionId: number | string,
+  ): RelayWebSocketLike | null => {
+    try {
+      return createWebSocket(url);
+    } catch (error) {
+      relayLogger.warn(
+        { connectionId, reason: webSocketSetupError(error).message },
+        `relay_${kind}_connect_failed`,
+      );
+      return null;
+    }
+  };
+
   const connectControl = (): void => {
     if (stopped) return;
 
@@ -166,7 +213,11 @@ export function startRelayTransport({
       serverId,
       role: "server",
     });
-    const socket = createWebSocket(url);
+    const socket = tryCreateSocket(url, "control", connectionId);
+    if (!socket) {
+      scheduleReconnect();
+      return;
+    }
     controlWs = socket;
     let controlConnected = false;
 
@@ -263,6 +314,7 @@ export function startRelayTransport({
         "relay_control_disconnected",
       );
       controlWs = null;
+      resetControlClients();
       if (controlKeepaliveInterval) {
         clearInterval(controlKeepaliveInterval);
         controlKeepaliveInterval = null;
@@ -304,26 +356,24 @@ export function startRelayTransport({
       }
       if (msg.type === "pong") return;
       if (msg.type === "sync") {
-        for (const clientConnectionId of msg.connectionIds) {
-          ensureClientDataSocket(clientConnectionId);
+        // Control reconnects do not tear down live relay data sockets. Reconcile
+        // the full list in case a client left while control was unavailable.
+        activeClients = new Set(msg.connectionIds);
+        for (const id of dataRetries.keys()) {
+          if (!activeClients.has(id)) cancelDataRetry(id);
         }
+        for (const id of dataSockets.keys()) {
+          if (!activeClients.has(id)) removeClient(id);
+        }
+        for (const id of activeClients) ensureClientDataSocket(id);
         return;
       }
       if (msg.type === "connected") {
+        activeClients.add(msg.connectionId);
         ensureClientDataSocket(msg.connectionId);
         return;
       }
-      if (msg.type === "disconnected") {
-        const existing = dataSockets.get(msg.connectionId);
-        if (existing) {
-          try {
-            existing.close(1001, "Client disconnected");
-          } catch {
-            // ignore
-          }
-          dataSockets.delete(msg.connectionId);
-        }
-      }
+      if (msg.type === "disconnected") removeClient(msg.connectionId);
     });
   };
 
@@ -332,17 +382,36 @@ export function startRelayTransport({
     if (reconnectTimeout) return;
 
     reconnectAttempt += 1;
-    const delayMs = Math.min(30000, 1000 * reconnectAttempt);
+    const delayMs = reconnectDelay(reconnectAttempt);
     reconnectTimeout = setTimeout(() => {
       reconnectTimeout = null;
       connectControl();
     }, delayMs);
   };
 
-  const ensureClientDataSocket = (connectionId: string): void => {
-    if (stopped) return;
-    if (!connectionId) return;
-    if (dataSockets.has(connectionId)) return;
+  const scheduleDataRetry = (connectionId: string, attempt: number): void => {
+    const control = controlWs;
+    if (stopped || control?.readyState !== WebSocket.OPEN || !activeClients.has(connectionId))
+      return;
+    // A late control sync can arrive after the relay's own retry window.
+    const timer = setTimeout(() => {
+      if (dataRetries.get(connectionId) !== timer || controlWs !== control) return;
+      dataRetries.delete(connectionId);
+      ensureClientDataSocket(connectionId, attempt + 1);
+    }, reconnectDelay(attempt));
+    dataRetries.set(connectionId, timer);
+  };
+
+  const ensureClientDataSocket = (connectionId: string, attempt = 1): void => {
+    if (stopped || controlWs?.readyState !== WebSocket.OPEN || !activeClients.has(connectionId))
+      return;
+    if (dataRetries.has(connectionId)) return;
+    const existing = dataSockets.get(connectionId);
+    if (existing) {
+      if (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)
+        return;
+      dataSockets.delete(connectionId);
+    }
 
     const url = buildRelayWebSocketUrl({
       endpoint: relayEndpoint,
@@ -351,10 +420,14 @@ export function startRelayTransport({
       role: "server",
       connectionId,
     });
-    const socket = createWebSocket(url);
+    const socket = tryCreateSocket(url, "data", connectionId);
+    if (!socket) {
+      scheduleDataRetry(connectionId, attempt);
+      return;
+    }
     dataSockets.set(connectionId, socket);
 
-    let attached = false;
+    let opened = false;
     const openTimeout = setTimeout(() => {
       if (stopped) return;
       if (socket.readyState === WebSocket.OPEN) return;
@@ -366,17 +439,27 @@ export function startRelayTransport({
       }
     }, 15_000);
 
-    socket.on("open", () => {
+    socket.on("open", async () => {
       clearTimeout(openTimeout);
+      if (stopped || opened || dataSockets.get(connectionId) !== socket) return;
       relayLogger.info({ connectionId }, "relay_data_connected");
-      if (attached) return;
-      attached = true;
+      opened = true;
       const externalMetadata: ExternalSocketMetadata = {
         transport: "relay",
         externalSessionKey: `session:${connectionId}`,
         relayConnectionId: connectionId,
       };
-      void attachSocket(socket, externalMetadata);
+      try {
+        await attachSocket(socket, externalMetadata);
+      } catch {
+        if (stopped || dataSockets.get(connectionId) !== socket) return;
+        relayLogger.warn({ connectionId }, "relay_data_attach_failed");
+        try {
+          socket.close(1011, "Relay session admission failed");
+        } catch {
+          socket.terminate();
+        }
+      }
     });
 
     socket.on("close", (code, reason) => {
@@ -387,6 +470,10 @@ export function startRelayTransport({
       );
       if (dataSockets.get(connectionId) === socket) {
         dataSockets.delete(connectionId);
+        // After an established socket closes, the relay closes the client with
+        // 1012 to force a new handshake. Only retry an incomplete upgrade.
+        if (!opened) scheduleDataRetry(connectionId, attempt);
+        else activeClients.delete(connectionId);
       }
     });
 

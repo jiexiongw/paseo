@@ -8,6 +8,7 @@ log.transports.console.level = "info";
 log.initialize({ spyRendererConsole: true });
 
 import { inheritLoginShellEnv } from "./login-shell-env.js";
+import { readProxyConfig } from "@getpaseo/server/daemon-control";
 
 import { createBrowserProfileCatalog } from "./features/browser-profile-catalog.js";
 import path from "node:path";
@@ -1186,6 +1187,18 @@ async function bootstrap(): Promise<void> {
   }
 
   await app.whenReady();
+  if (process.platform === "darwin") {
+    const config = await readProxyConfig(process.env, process.platform, true);
+    if (config.mode === "manual") {
+      await session.defaultSession.setProxy({
+        mode: "fixed_servers",
+        proxyRules: config.url,
+        proxyBypassRules: config.bypass.join(","),
+      });
+    } else if (config.mode === "direct") {
+      await session.defaultSession.setProxy({ mode: "direct" });
+    }
+  }
   installAppSessionPermissions(session.defaultSession, {
     trustedOrigin: APP_TRUSTED_ORIGIN,
     externalProtocolPolicy,

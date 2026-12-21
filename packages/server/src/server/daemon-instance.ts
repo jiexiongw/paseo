@@ -313,3 +313,5 @@ export async function startDaemonInstance(input: {
     signal?.removeEventListener("abort", cancel);
   }
 }
+
+export { readProxyConfig } from "./network/proxy-config.js";

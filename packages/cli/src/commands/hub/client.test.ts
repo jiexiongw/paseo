@@ -1,9 +1,20 @@
 import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, it } from "vitest";
+import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, it, vi } from "vitest";
 import { HubHttpClient } from "./hub-client/index.js";
 import { HubCommandError } from "./error.js";
+
+// Use a synthetic system snapshot even on machines configured with PAC or SOCKS.
+const { snapshot } = vi.hoisted(() => ({ snapshot: vi.fn(() => "<dictionary> {\n}") }));
+vi.mock("@getpaseo/server/network", async (importOriginal) => {
+  const { createMacProxyFetch } = await importOriginal<typeof import("@getpaseo/server/network")>();
+  return { createMacProxyFetch: () => createMacProxyFetch(snapshot) };
+});
 
 const servers: Array<ReturnType<typeof createServer>> = [];
 
@@ -274,3 +285,44 @@ function closeServer(server: ReturnType<typeof createServer>): Promise<void> {
     });
   });
 }
+
+it.skipIf(process.platform !== "darwin").each(["system", "manual"])(
+  "routes CLI login start and poll via the %s proxy",
+  async (mode) => {
+    const home = await mkdtemp(join(tmpdir(), "hub-login-"));
+    const proxy = createServer((_, res) => res.writeHead(502).end());
+    servers.push(proxy);
+    const tunnels: string[] = [];
+    proxy.on("connect", (req, socket) => {
+      tunnels.push(req.url!);
+      socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    });
+    try {
+      proxy.listen(0, "127.0.0.1");
+      await once(proxy, "listening");
+      const port = (proxy.address() as AddressInfo).port;
+      vi.stubEnv("PASEO_HOME", home);
+      if (mode === "system") {
+        snapshot.mockReturnValueOnce(`<dictionary> {
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : ${port}
+}`);
+      } else
+        await writeFile(
+          join(home, "proxy.json"),
+          JSON.stringify({ mode: "manual", url: "http://127.0.0.1:" + port }),
+        );
+      const hub = new HubHttpClient();
+      const origin = "https://0.0.0.0:" + port;
+      await assert.rejects(hub.startCliAuthorization(origin), { code: "HUB_NETWORK_ERROR" });
+      assert.deepEqual(await hub.pollCliAuthorization(origin, "test-code", 1500), {
+        status: "retry_later",
+      });
+      assert.deepEqual(tunnels, ["0.0.0.0:" + port, "0.0.0.0:" + port]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);

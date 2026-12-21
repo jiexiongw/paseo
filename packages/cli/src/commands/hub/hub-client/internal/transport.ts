@@ -3,6 +3,7 @@ import { HubCommandError } from "../../error.js";
 import { hubRequestFailure } from "./problem.js";
 
 interface HubRequest<T> {
+  fetchApi?: typeof fetch;
   origin: string;
   path: string;
   method: "GET" | "POST";
@@ -18,7 +19,7 @@ export async function requestHub<T>(input: HubRequest<T>): Promise<T> {
   const signal = AbortSignal.timeout(input.timeoutMilliseconds ?? 15_000);
   let response: Response;
   try {
-    response = await fetch(`${input.origin}${input.path}`, {
+    response = await (input.fetchApi ?? fetch)(`${input.origin}${input.path}`, {
       method: input.method,
       headers: {
         ...(input.apiKey === undefined ? {} : { authorization: `Bearer ${input.apiKey}` }),

@@ -34,6 +34,11 @@
       "source": "./src/terminal/agent-hooks/provider-registry.ts",
       "default": "./dist/server/terminal/agent-hooks/provider-registry.js"
     },
+    "./network": {
+      "types": "./dist/server/server/network/index.d.ts",
+      "source": "./src/server/network/index.ts",
+      "default": "./dist/server/server/network/index.js"
+    },
     "./daemon-control": {
       "types": "./dist/server/server/daemon-instance.d.ts",
       "source": "./src/server/daemon-instance.ts",

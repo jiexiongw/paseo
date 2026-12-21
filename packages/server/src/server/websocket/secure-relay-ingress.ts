@@ -46,7 +46,7 @@ export interface SecureRelayIngressOptions {
 
 /**
  * Secures `socket` and admits it through `attach`. Messages the peer sends
- * before `attach` resolves are delivered once it has.
+ * before `attach` resolves are delivered in order while the connection stays open.
  *
  * A peer that never completes the handshake is terminated after
  * {@link HANDSHAKE_TIMEOUT_MS}; a failed handshake closes the socket.
@@ -57,6 +57,8 @@ export async function admitSecuredRelaySocket(
   attach: (secured: SecuredRelaySocket) => Promise<void>,
 ): Promise<void> {
   const { logger } = options;
+  let handshakeComplete = false;
+  let pendingMessages: Array<string | ArrayBuffer> | null = [];
   const handshakeTimeout = setTimeout(() => {
     logger.warn("relay_e2ee_handshake_timeout_terminating");
     socket.terminate();
@@ -64,14 +66,13 @@ export async function admitSecuredRelaySocket(
   try {
     const relayTransport = createRelayTransportAdapter(socket, logger);
     const emitter = new EventEmitter();
-    const pendingMessages: Array<string | ArrayBuffer> = [];
     let attached = false;
     const emitMessage = (data: string | ArrayBuffer) => {
       if (attached) {
         emitter.emit("message", data);
         return;
       }
-      pendingMessages.push(data);
+      pendingMessages?.push(data);
     };
     const channel = await openDaemonSecureChannel(relayTransport, {
       daemonKeyPair: options.daemonKeyPair,
@@ -81,11 +82,17 @@ export async function admitSecuredRelaySocket(
         onclose: (code, reason) => emitter.emit("close", code, reason),
         onerror: (error) => {
           logger.warn({ err: error }, "relay_e2ee_error");
-          emitter.emit("error", error);
+          // Admission may not have installed a session error handler yet.
+          if (emitter.listenerCount("error") > 0) emitter.emit("error", error);
         },
       },
     });
+    handshakeComplete = true;
     clearTimeout(handshakeTimeout);
+    // Replaying early records can close the channel before the handshake resolves.
+    // A local stop can also put the physical socket in CLOSING before its close event.
+    const isOpen = () => channel.isOpen() && socket.readyState === 1;
+    if (!isOpen()) return;
     const encryptedSocket = createEncryptedRelaySocket({
       channel,
       emitter,
@@ -93,13 +100,14 @@ export async function admitSecuredRelaySocket(
       terminateTransport: () => socket.terminate(),
     });
     await attach({ socket: encryptedSocket, securityMode: channel.securityMode() });
-    attached = true;
     for (const message of pendingMessages) {
+      if (!isOpen()) return;
       emitter.emit("message", message);
     }
-    pendingMessages.length = 0;
+    // Even the last buffered message can trigger a close.
+    attached = isOpen();
   } catch (error) {
-    if (error instanceof SecureChannelRejectedError) {
+    if (!handshakeComplete && error instanceof SecureChannelRejectedError) {
       logger.warn({ reason: error.message }, "relay_e2ee_handshake_rejected");
       try {
         socket.close(error.closeCode, error.closeReason);
@@ -108,13 +116,19 @@ export async function admitSecuredRelaySocket(
       }
       return;
     }
-    logger.warn({ err: error }, "relay_e2ee_handshake_failed");
+    if (handshakeComplete) logger.warn("relay_session_admission_failed");
+    else logger.warn({ err: error }, "relay_e2ee_handshake_failed");
     try {
-      socket.close(1011, "E2EE handshake failed");
+      socket.close(
+        1011,
+        handshakeComplete ? "Relay session admission failed" : "E2EE handshake failed",
+      );
     } catch {
       // ignore
     }
   } finally {
+    // Transport callbacks can outlive a failed admission. Drop the queue on every exit.
+    pendingMessages = null;
     clearTimeout(handshakeTimeout);
   }
 }

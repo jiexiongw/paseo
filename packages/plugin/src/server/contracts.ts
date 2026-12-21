@@ -73,6 +73,8 @@ export interface PluginServerContext extends PluginLifecycleRegistration {
     ) => PluginWireInput<ZodInput<OutputSchema>> | Promise<PluginWireInput<ZodInput<OutputSchema>>>,
   ): void;
   registerProvider(provider: ProviderRegistration): void;
+  /** CLI proxy settings for the given primary URL. Delete keys with empty values. */
+  proxyOverrides?(address: string): Record<string, string> | undefined;
   registerUsageSource(source: UsageSourceRegistration): void;
   registerWorktreeManager(manager: WorktreeManagerRegistration): () => void;
   registerTunnelProvider(provider: TunnelProviderRegistration): () => void;

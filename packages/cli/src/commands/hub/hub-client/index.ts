@@ -55,9 +55,24 @@ export interface HubManualRunRequest {
 }
 
 export class HubHttpClient {
-  startCliAuthorization(origin: string): Promise<CliAuthorization> {
+  #loginFetch?: Promise<typeof fetch>;
+
+  private loginFetch(): Promise<typeof fetch> {
+    if (process.platform !== "darwin") return Promise.resolve(fetch);
+    return (this.#loginFetch ??= import("@getpaseo/server/network")
+      .then(({ createMacProxyFetch }) => createMacProxyFetch())
+      .catch(() => {
+        throw new HubCommandError(
+          "HUB_PROXY_ERROR",
+          "Cannot initialize the macOS proxy for Hub login. Check system settings and proxy.json.",
+        );
+      }));
+  }
+
+  async startCliAuthorization(origin: string): Promise<CliAuthorization> {
     return requestHub({
       origin,
+      fetchApi: await this.loginFetch(),
       path: "/api/v1/cli-authorizations",
       method: "POST",
       body: {},
@@ -75,6 +90,7 @@ export class HubHttpClient {
     try {
       return await requestHub({
         origin,
+        fetchApi: await this.loginFetch(),
         path: "/api/v1/cli-authorizations/poll",
         method: "POST",
         body: { deviceCode },
